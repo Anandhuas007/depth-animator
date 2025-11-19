@@ -22,6 +22,11 @@
             top: 0;
             left: 0;
             z-index: 1;
+            cursor: grab;
+        }
+
+        #canvas-container:active {
+            cursor: grabbing;
         }
 
         #ui-container {
@@ -37,6 +42,8 @@
             width: 280px;
             box-shadow: 0 10px 30px rgba(0,0,0,0.5);
             transition: opacity 0.3s;
+            max-height: 90vh;
+            overflow-y: auto;
         }
 
         h1 {
@@ -96,10 +103,30 @@
             font-size: 14px;
             margin-bottom: 10px;
             transition: opacity 0.2s;
+            text-align: center;
         }
 
         .btn:hover {
             opacity: 0.9;
+        }
+
+        .btn-record {
+            background: linear-gradient(45deg, #ff416c, #ff4b2b);
+        }
+
+        .btn-record.recording {
+            animation: pulse 1.5s infinite;
+            background: #ff0000;
+        }
+        
+        .btn-snapshot {
+            background: linear-gradient(45deg, #11998e, #38ef7d);
+        }
+
+        @keyframes pulse {
+            0% { box-shadow: 0 0 0 0 rgba(255, 0, 0, 0.7); }
+            70% { box-shadow: 0 0 0 10px rgba(255, 0, 0, 0); }
+            100% { box-shadow: 0 0 0 0 rgba(255, 0, 0, 0); }
         }
 
         input[type="file"] {
@@ -136,8 +163,8 @@
         <button class="btn" onclick="document.getElementById('fileInput').click()">Upload Photo</button>
         <input type="file" id="fileInput" accept="image/*">
 
-        <!-- 🔽 New button: save current frame as PNG -->
-        <button class="btn" id="savePngBtn">Save Frame as PNG</button>
+        <button id="snapshotBtn" class="btn btn-snapshot">Take Snapshot (PNG)</button>
+        <button id="recordBtn" class="btn btn-record">Start Recording (Video)</button>
 
         <div class="control-group">
             <label><span>Depth Amount</span> <span id="depthVal">20</span></label>
@@ -160,7 +187,9 @@
         </div>
 
         <div class="hint">
-            <strong>How it works:</strong> Brighter pixels become "higher", darker pixels become "lower". Works best with high-contrast portraits or backlit objects.
+            <strong>Controls:</strong> Click and drag to rotate the view.
+            <br>
+            <strong>Output:</strong> Snapshot saves as .png, Video as .webm
         </div>
     </div>
 
@@ -170,16 +199,12 @@
         // --- Three.js Setup ---
         const container = document.getElementById('canvas-container');
         const scene = new THREE.Scene();
-
-        const camera = new THREE.PerspectiveCamera(
-            45,
-            window.innerWidth / window.innerHeight,
-            0.1,
-            1000
-        );
+        
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
         camera.position.z = 50;
 
-        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        // preserveDrawingBuffer is essential for taking snapshots
+        const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true }); 
         renderer.setSize(window.innerWidth, window.innerHeight);
         renderer.setPixelRatio(window.devicePixelRatio);
         container.appendChild(renderer.domElement);
@@ -197,49 +222,42 @@
         let textureLoader = new THREE.TextureLoader();
         let currentImageSrc = null;
         
-        // Default placeholder (wireframe grid)
         createPlaceholderMesh();
 
-        // --- UI Elements ---
+        // --- UI & Logic ---
         const fileInput = document.getElementById('fileInput');
         const depthRange = document.getElementById('depthRange');
         const detailRange = document.getElementById('detailRange');
         const wireframeCheck = document.getElementById('wireframeCheck');
         const autoRotateCheck = document.getElementById('autoRotateCheck');
         const loadingDiv = document.getElementById('loading');
-        const savePngBtn = document.getElementById('savePngBtn');
-        const depthVal = document.getElementById('depthVal');
-        const detailVal = document.getElementById('detailVal');
+        const recordBtn = document.getElementById('recordBtn');
+        const snapshotBtn = document.getElementById('snapshotBtn');
 
-        // Update depth live
+        // Recording Variables
+        let mediaRecorder;
+        let recordedChunks = [];
+        let isRecording = false;
+
+        // Updates
         depthRange.addEventListener('input', (e) => {
-            depthVal.innerText = e.target.value;
+            document.getElementById('depthVal').innerText = e.target.value;
             if (mesh) mesh.material.displacementScale = parseFloat(e.target.value);
         });
 
-        // Change detail re-builds mesh
         detailRange.addEventListener('change', (e) => {
-            const value = parseInt(e.target.value, 10);
-            detailVal.innerText =
-                value <= 150 ? 'Low' :
-                value <= 300 ? 'Med' : 'High';
-
-            if (currentImageSrc) {
-                loadTexture(currentImageSrc);
-            }
+            if (currentImageSrc) loadTexture(currentImageSrc);
         });
 
         wireframeCheck.addEventListener('change', (e) => {
-            if (mesh) mesh.material.wireframe = e.target.checked;
+            if(mesh) mesh.material.wireframe = e.target.checked;
         });
 
         // File Upload
         fileInput.addEventListener('change', (e) => {
             const file = e.target.files[0];
             if (!file) return;
-
             loadingDiv.style.display = 'block';
-
             const reader = new FileReader();
             reader.onload = (event) => {
                 currentImageSrc = event.target.result;
@@ -248,34 +266,87 @@
             reader.readAsDataURL(file);
         });
 
-        // 🔽 Save current frame as PNG
-        savePngBtn.addEventListener('click', () => {
-            // Render once to ensure the latest frame
+        // --- Snapshot Logic ---
+        snapshotBtn.addEventListener('click', () => {
+            // Render explicitly to ensure the buffer is fresh
             renderer.render(scene, camera);
-
+            
             const dataURL = renderer.domElement.toDataURL('image/png');
             const a = document.createElement('a');
             a.href = dataURL;
-            a.download = `depth_frame_${Date.now()}.png`;
+            a.download = '3d-depth-snapshot.png';
+            document.body.appendChild(a);
             a.click();
+            document.body.removeChild(a);
         });
+
+        // --- Video Recording Logic ---
+        recordBtn.addEventListener('click', () => {
+            if (!isRecording) {
+                startRecording();
+            } else {
+                stopRecording();
+            }
+        });
+
+        function startRecording() {
+            const stream = renderer.domElement.captureStream(30); // 30 FPS
+            recordedChunks = [];
+            
+            // Create MediaRecorder
+            try {
+                mediaRecorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp9' });
+            } catch (e) {
+                // Fallback if vp9 not supported
+                mediaRecorder = new MediaRecorder(stream);
+            }
+
+            mediaRecorder.ondataavailable = (event) => {
+                if (event.data.size > 0) {
+                    recordedChunks.push(event.data);
+                }
+            };
+
+            mediaRecorder.onstop = downloadVideo;
+            mediaRecorder.start();
+
+            isRecording = true;
+            recordBtn.textContent = "Stop Recording";
+            recordBtn.classList.add('recording');
+        }
+
+        function stopRecording() {
+            mediaRecorder.stop();
+            isRecording = false;
+            recordBtn.textContent = "Start Recording (Video)";
+            recordBtn.classList.remove('recording');
+        }
+
+        function downloadVideo() {
+            const blob = new Blob(recordedChunks, { type: 'video/webm' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = '3d-depth-animation.webm';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+        }
+
 
         function loadTexture(src) {
             textureLoader.load(src, (texture) => {
                 loadingDiv.style.display = 'none';
-                
                 const img = texture.image;
-                const screenAspect = window.innerWidth / window.innerHeight;
                 const imgAspect = img.width / img.height;
 
-                // Remove old mesh
                 if (mesh) {
                     scene.remove(mesh);
                     mesh.geometry.dispose();
                     mesh.material.dispose();
                 }
 
-                // Plane size to fit nicely in view
                 let width, height;
                 if (imgAspect > 1) {
                     width = 30;
@@ -285,10 +356,8 @@
                     width = 30 * imgAspect;
                 }
 
-                const segs = parseInt(detailRange.value, 10);
-
+                const segs = parseInt(detailRange.value);
                 const geometry = new THREE.PlaneGeometry(width, height, segs, segs);
-
                 const material = new THREE.MeshStandardMaterial({
                     map: texture,
                     displacementMap: texture,
@@ -301,50 +370,74 @@
 
                 mesh = new THREE.Mesh(geometry, material);
                 scene.add(mesh);
-
+                
                 camera.position.set(0, 0, 50);
                 camera.lookAt(0, 0, 0);
+                
+                // Reset rotation
+                targetRotationX = 0;
+                targetRotationY = 0;
             });
         }
 
         function createPlaceholderMesh() {
-            const geometry = new THREE.PlaneGeometry(30, 30, 50, 50);
-            const material = new THREE.MeshStandardMaterial({ 
-                color: 0x222222, 
-                wireframe: true,
-                displacementScale: 5
-            });
-            mesh = new THREE.Mesh(geometry, material);
-            scene.add(mesh);
+             const geometry = new THREE.PlaneGeometry(30, 30, 50, 50);
+             const material = new THREE.MeshStandardMaterial({ 
+                 color: 0x222222, 
+                 wireframe: true,
+                 displacementScale: 5
+             });
+             mesh = new THREE.Mesh(geometry, material);
+             scene.add(mesh);
         }
 
-        // --- Animation & Interaction ---
-        let mouseX = 0;
-        let mouseY = 0;
+        // --- Interaction Logic (Drag to Rotate) ---
+        
+        let isDragging = false;
+        let previousMousePosition = { x: 0, y: 0 };
         let targetRotationX = 0;
         let targetRotationY = 0;
 
-        document.addEventListener('mousemove', (event) => {
-            mouseX = (event.clientX - window.innerWidth / 2) / (window.innerWidth / 2);
-            mouseY = (event.clientY - window.innerHeight / 2) / (window.innerHeight / 2);
+        // Mouse Events
+        container.addEventListener('mousedown', (e) => {
+            isDragging = true;
+            previousMousePosition = { x: e.clientX, y: e.clientY };
         });
+
+        document.addEventListener('mouseup', () => {
+            isDragging = false;
+        });
+
+        document.addEventListener('mousemove', (e) => {
+            if (isDragging) {
+                const deltaMove = {
+                    x: e.clientX - previousMousePosition.x,
+                    y: e.clientY - previousMousePosition.y
+                };
+
+                // Update target rotation based on drag distance
+                // Adjust 0.005 to change sensitivity
+                targetRotationY += deltaMove.x * 0.01; 
+                targetRotationX += deltaMove.y * 0.01;
+
+                previousMousePosition = { x: e.clientX, y: e.clientY };
+            }
+        });
+
+        // --- Animation Loop ---
 
         function animate() {
             requestAnimationFrame(animate);
 
             if (mesh) {
-                if (autoRotateCheck.checked) {
-                    const time = Date.now() * 0.001;
-                    mesh.rotation.z = Math.sin(time * 0.5) * 0.05;
-                } else {
-                    mesh.rotation.z = 0;
+                // Auto Rotate (only if not dragging)
+                if (autoRotateCheck.checked && !isDragging) {
+                    targetRotationY += 0.002; // Slow continuous spin
                 }
 
-                targetRotationY = mouseX * 0.5;
-                targetRotationX = mouseY * 0.5;
-
-                mesh.rotation.y += (targetRotationY - mesh.rotation.y) * 0.05;
-                mesh.rotation.x += (targetRotationX - mesh.rotation.x) * 0.05;
+                // Apply smooth rotation
+                mesh.rotation.y += (targetRotationY - mesh.rotation.y) * 0.1;
+                mesh.rotation.x += (targetRotationX - mesh.rotation.x) * 0.1;
             }
 
             renderer.render(scene, camera);
@@ -352,12 +445,12 @@
 
         animate();
 
-        // Resize handler
         window.addEventListener('resize', () => {
             camera.aspect = window.innerWidth / window.innerHeight;
             camera.updateProjectionMatrix();
             renderer.setSize(window.innerWidth, window.innerHeight);
         });
+
     </script>
 </body>
 </html>
